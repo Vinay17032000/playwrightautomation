@@ -1,0 +1,23 @@
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+
+# Environment variables
+.env
+.env.*
+
+# Healing engine cache
+.healing-cache.json
+dom-*.html
+
+# Screenshots
+screenshots/
+
+# Logs
+logs/
+*.log
