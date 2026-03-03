@@ -1,3 +1,4 @@
+const FailureClassifier = require("./failureClassifier");
 const Logger = require("../utils/logger");
 const LocatorCache = require("./locatorCache");
 const DomExtractor = require("./domExtractor");
@@ -6,111 +7,306 @@ const LLMClient = require("./llmClient");
 const ResponseParser = require("./responseParser");
 const CandidateValidator = require("./candidateValidator");
 const FragilityScorer = require("./fragilityScorer");
+const HealingSession = require("./healingSession");
 const config = require("../config/config");
 
 class HealingEngine {
+
+  static STRATEGY_PRIORITY = {
+    id: 1,
+    getByTestId: 2,
+    getByRole: 3,
+    getByLabel: 4,
+    css: 5,
+    getByText: 6
+  };
+
+  /* ------------------------------------------------ */
+  /* ---------------- UTILITIES --------------------- */
+  /* ------------------------------------------------ */
+
+  static normalizeSelector(selector) {
+    if (!selector) return selector;
+    return selector
+      .replace(/\s*>>\s*nth=\d+/g, "")
+      .replace(/^internal:/, "")
+      .trim();
+  }
+
+  static extractIntentKeyword(intent) {
+    if (!intent) return "";
+
+    const GENERIC_WORDS = [
+      "button", "link", "field", "input",
+      "textbox", "icon", "dropdown", "menu"
+    ];
+
+    let cleaned = intent.toLowerCase();
+
+    for (const word of GENERIC_WORDS) {
+      cleaned = cleaned.replace(word, "");
+    }
+
+    return cleaned.trim();
+  }
+
+  // 🔵 Levenshtein Distance
+  static levenshtein(a, b) {
+    const matrix = Array.from({ length: b.length + 1 }, () => []);
+
+    for (let i = 0; i <= b.length; i++) matrix[i][0] = i;
+    for (let j = 0; j <= a.length; j++) matrix[0][j] = j;
+
+    for (let i = 1; i <= b.length; i++) {
+      for (let j = 1; j <= a.length; j++) {
+        if (b.charAt(i - 1) === a.charAt(j - 1)) {
+          matrix[i][j] = matrix[i - 1][j - 1];
+        } else {
+          matrix[i][j] = Math.min(
+            matrix[i - 1][j - 1] + 1,
+            matrix[i][j - 1] + 1,
+            matrix[i - 1][j] + 1
+          );
+        }
+      }
+    }
+
+    return matrix[b.length][a.length];
+  }
+
+  static similarity(a, b) {
+    if (!a || !b) return 0;
+    const distance = this.levenshtein(a, b);
+    return 1 - distance / Math.max(a.length, b.length);
+  }
+
+  static deduplicateCandidates(candidates) {
+    const seen = new Set();
+    const unique = [];
+
+    for (const candidate of candidates) {
+      const signature =
+        typeof candidate.value === "object"
+          ? `${candidate.strategy}:${JSON.stringify(candidate.value)}`
+          : `${candidate.strategy}:${candidate.value}`;
+
+      const normalized = signature.toLowerCase();
+
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        unique.push(candidate);
+      }
+    }
+
+    return unique;
+  }
+
+  /* ------------------------------------------------ */
+  /* -------- STRICT MODE INTELLIGENT RESOLUTION ---- */
+  /* ------------------------------------------------ */
+
+  static async attemptStrictModeResolution(context, testId) {
+
+    Logger.info("Strict mode detected. Intelligent disambiguation started.");
+
+    const locator = context.originalLocator;
+    const count = await locator.count();
+
+    if (count <= 1) return false;
+
+    const keyword = this.extractIntentKeyword(context.intent);
+    if (!keyword) return false;
+
+    const candidates = [];
+
+    for (let i = 0; i < count; i++) {
+
+      const element = locator.nth(i);
+
+      if (!(await element.isVisible())) continue;
+
+      const textContent = (await element.innerText()).toLowerCase();
+      const role = await element.getAttribute("role");
+
+      let score = this.similarity(keyword, textContent);
+
+      // Exact match boost
+      if (textContent === keyword) score += 0.2;
+
+      // Role-aware boost
+      if (context.action === "click" && role === "button") {
+        score += 0.1;
+      }
+
+      candidates.push({ index: i, score });
+    }
+
+    if (!candidates.length) return false;
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    const best = candidates[0];
+    const second = candidates[1];
+
+    Logger.info(
+      `Strict scoring → best: ${best.score.toFixed(2)}`
+    );
+
+    if (
+      best.score >= 0.65 &&
+      (!second || best.score - second.score >= 0.15)
+    ) {
+
+      Logger.info("Strict mode safely resolved via scoring.");
+
+      const resolved = locator.nth(best.index);
+      await this.retryAction(context, resolved, testId);
+
+      return true;
+    }
+
+    Logger.warn("Strict mode resolution confidence insufficient.");
+    return false;
+  }
+
+  /* ------------------------------------------------ */
+  /* ---------------- HEALING FLOW ------------------ */
+  /* ------------------------------------------------ */
+
   static async healAndRetry(context) {
+
+    if (!context.page || context.page.isClosed()) {
+      throw context.error;
+    }
+
     Logger.warn("Healing triggered.");
+
+    const testId = context.page;
+    HealingSession.init(testId);
+
+    if (HealingSession.shouldAbort(testId, config)) {
+      throw context.error;
+    }
+
+    const classification = FailureClassifier.classify(context.error);
+
+    // 🔵 Strict Mode Intelligent Handling
+    if (classification.type === "strict_mode") {
+      const resolved = await this.attemptStrictModeResolution(context, testId);
+      if (resolved) return;
+    }
+
+    // 🔹 Smart Retry
+    if (classification.retriable) {
+      try {
+
+        const count = await context.originalLocator.count();
+        if (count === 0) throw context.error;
+
+        switch (context.action) {
+          case "click":
+            await context.originalLocator.click({ timeout: 1200 });
+            break;
+          case "fill":
+            await context.originalLocator.fill(context.value, { timeout: 1200 });
+            break;
+        }
+
+        Logger.info("Smart retry succeeded.");
+        return;
+
+      } catch (retryError) {
+        context.error = retryError;
+      }
+    }
+
+    HealingSession.incrementHealing(testId);
 
     const originalSelector = context.originalLocator.toString();
     const currentUrl = context.page.url();
 
-    // 1️⃣ Check cache
     const cached = LocatorCache.find(originalSelector, currentUrl);
 
     if (cached) {
-      Logger.info("Using cached healed locator.");
-
       const healedLocator = context.page.locator(cached.healedSelector);
-      return await this.retryAction(context, healedLocator);
+      return await this.retryAction(context, healedLocator, testId);
     }
 
-    // 2️⃣ Extract structured DOM
     const domContext = await DomExtractor.extract(context.page);
+    if (!domContext) throw context.error;
 
-    if (!domContext) {
-      Logger.error("DOM extraction failed.");
-      throw context.error;
-    }
-
-    // 3️⃣ Build prompt
     const prompt = PromptBuilder.build(context, domContext);
-
-    // 4️⃣ Call OpenAI
     const rawResponse = await LLMClient.getCandidates(prompt);
+    let candidates = ResponseParser.parse(rawResponse);
 
-    // 5️⃣ Parse response
-    const candidates = ResponseParser.parse(rawResponse);
+    candidates.sort((a, b) => {
+      const pa = this.STRATEGY_PRIORITY[a.strategy] ?? 99;
+      const pb = this.STRATEGY_PRIORITY[b.strategy] ?? 99;
+      return pa - pb;
+    });
 
-    if (!candidates.length) {
-      Logger.error("No valid candidates returned from LLM.");
-      throw context.error;
-    }
+    candidates = this.deduplicateCandidates(candidates);
 
-    // 6️⃣ Validate candidates
     const validatedResult = await CandidateValidator.validate(
       context.page,
       candidates,
       context,
-      config,
+      config
     );
 
-    if (!validatedResult) {
-      Logger.error("No candidate passed validation.");
-      throw context.error;
-    }
+    if (!validatedResult) throw context.error;
 
     const { locator, strategy } = validatedResult;
 
-    // 7️⃣ Score validated strategy (NOT first candidate)
-    const confidence = FragilityScorer.score(strategy);
+    const selectorString = this.normalizeSelector(
+      locator._selector || locator.toString()
+    );
+
+    const confidence = FragilityScorer.score(
+      strategy,
+      selectorString,
+      context.action
+    );
 
     if (confidence < config.minimumConfidenceScore) {
-      Logger.error(`Candidate confidence too low (${confidence}).`);
       throw context.error;
     }
 
-    Logger.info(`Healing successful using ${strategy}`);
-
-    // 8️⃣ Cache success
     LocatorCache.save(
       originalSelector,
       currentUrl,
-      locator._selector || locator.toString(),
-      confidence,
+      selectorString,
+      confidence
     );
 
-    // 9️⃣ Retry original action
-    return await this.retryAction(context, locator);
+    return await this.retryAction(context, locator, testId);
   }
 
-  static async retryAction(context, locator) {
-    if (context.page.isClosed()) {
-      throw context.error;
-    }
+  static async retryAction(context, locator, testId) {
 
-    if (context.action === "click") {
-      await locator.click({ timeout: config.healingActionTimeout });
-    }
+    switch (context.action) {
 
-    if (context.action === "fill") {
-      await locator.fill(context.value, {
-        timeout: config.healingActionTimeout,
-      });
-    }
+      case "click":
+        await locator.click({
+          timeout: config.healingActionTimeout,
+          force: true,
+          noWaitAfter: true
+        });
+        await context.page.waitForTimeout(200);
+        break;
 
-    if (context.action === "hover") {
-      await locator.hover({ timeout: config.healingActionTimeout });
-    }
-
-    if (context.action === "select") {
-      await locator.selectOption(context.value, {
-        timeout: config.healingActionTimeout,
-      });
+      case "fill":
+        await locator.fill(context.value, {
+          timeout: config.healingActionTimeout
+        });
+        break;
     }
 
     Logger.info("Healing retry succeeded.");
-    return;
+
+    if (testId) {
+      HealingSession.setDomSnapshot(testId, null, null);
+    }
   }
 }
 

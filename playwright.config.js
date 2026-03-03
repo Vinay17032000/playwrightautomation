@@ -18,8 +18,8 @@ export default defineConfig({
       overwrite: true,
       showTrace: false,
       showAttachment: true
-    }]
-    ['allure-playwright']*/
+    }]*/
+    ['allure-playwright']
   ],
 
   use: {

@@ -3,11 +3,12 @@ const BasePage = require("../framework/core/basePage");
 class LoginPage extends BasePage {
   constructor(page) {
     super(page);
-    this.loginLink = page.locator("#login2-br");
-    //this.loginLink = page.locator("#login2");
-    this.usernameInput = page.locator("#loginusername");
-    this.passwordInput = page.locator("#loginpassword");
-    this.loginButton = page.getByRole("button", { name: "Log in" });
+    //this.loginLink = page.locator("#login2-br");
+    this.loginLink = page.locator("#login2");
+    this.usernameInput = page.locator("#loginusname");
+    this.passwordInput = page.locator("#loginpasword");
+    this.loginButton = page.getByRole("button", { name: "Lo" })
+    //page.locator('#logInModal button.btn-primary');
   }
 
   async gotoLoginPage() {
