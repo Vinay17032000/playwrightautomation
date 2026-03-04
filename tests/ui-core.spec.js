@@ -23,7 +23,6 @@ test.describe('UI Core Flow', () => {
   });
 
   test('Home page validations @sanity', async ({ page }) => {
-
     await expect(page).toHaveTitle('STORE');
     await expect(page).toHaveURL(/demoblaze/);
   });

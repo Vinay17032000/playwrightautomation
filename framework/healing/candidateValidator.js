@@ -1,12 +1,22 @@
-const Logger = require('../utils/logger');
+const Logger = require("../utils/logger");
 
 class CandidateValidator {
 
   static async validate(page, candidates, context, config) {
 
-    for (const candidate of candidates.slice(0, config.maxCandidatesToValidate)) {
+    if (!page || page.isClosed()) {
+      return null;
+    }
+
+    const MAX = config.maxCandidatesToValidate || 5;
+
+    for (const candidate of candidates.slice(0, MAX)) {
 
       try {
+
+        if (!page || page.isClosed()) {
+          return null;
+        }
 
         let locator;
 
@@ -56,23 +66,24 @@ class CandidateValidator {
             continue;
         }
 
-        const count = await locator.count();
+        const count = await locator.count().catch(() => 0);
+        if (count === 0) continue;
 
-        if (count >= 1) {
+        // 🔵 Prefer exact single match (strict-safe)
+        if (count === 1) {
 
-          const first = locator.first();
+          const single = locator;
 
-          const isVisible = await first.isVisible().catch(() => false);
+          const isVisible = await single.isVisible().catch(() => false);
           if (!isVisible) continue;
 
-          // 🔥 IMPORTANT: Extra validation for click actions
+          // 🔥 Click safety check
           if (context.action === "click") {
 
-            const tagName = await first.evaluate(el =>
+            const tagName = await single.evaluate(el =>
               el.tagName.toLowerCase()
-            );
+            ).catch(() => null);
 
-            // Only allow interactive elements for click healing
             if (!["button", "a", "input"].includes(tagName)) {
               continue;
             }
@@ -81,10 +92,35 @@ class CandidateValidator {
           Logger.info(`Valid locator found using ${candidate.strategy}`);
 
           return {
+            locator: single,
+            strategy: candidate.strategy
+          };
+        }
+
+        // 🔵 Multiple matches case
+        // Only allow multi-match resolution for strong strategies
+        if (
+          count > 1 &&
+          (candidate.strategy === "id" ||
+           candidate.strategy === "getByTestId")
+        ) {
+
+          const first = locator.first();
+
+          const isVisible = await first.isVisible().catch(() => false);
+          if (!isVisible) continue;
+
+          Logger.info(
+            `Valid locator found using ${candidate.strategy} (multi-match resolved)`
+          );
+
+          return {
             locator: first,
             strategy: candidate.strategy
           };
         }
+
+        // Otherwise skip ambiguous multi-match candidates
 
       } catch (err) {
         continue;
